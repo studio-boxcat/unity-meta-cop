@@ -1,0 +1,20 @@
+[package]
+name = "unity-meta-cop"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+description = "Pre-commit hook that verifies Unity .meta files are paired with their assets in a staged commit."
+
+[[bin]]
+name = "unity-meta-cop"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+unity-path-rules = { path = "../unity-assetdb/crates/unity-path-rules" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
