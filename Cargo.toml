@@ -1,10 +1,10 @@
 [package]
 name = "unity-meta-cop"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.85"
-license = "MIT OR Apache-2.0"
-description = "Pre-commit hook that verifies Unity .meta files are paired with their assets in a staged commit."
+license = "MIT"
+description = "Pre-commit hook that auto-synthesizes missing Unity .meta files (and prunes orphaned ones) for staged commits."
 
 [[bin]]
 name = "unity-meta-cop"
@@ -13,6 +13,10 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1"
 unity-path-rules = { path = "../unity-assetdb/crates/unity-path-rules" }
+# `unity-assetdb` provides the `.meta` synthesis primitives (`generate_guid`,
+# `importer_for_path`, `render_meta`) via its `register` module. Default
+# features drop the `cli` feature (we don't need clap).
+unity-assetdb = { path = "../unity-assetdb", default-features = false }
 
 [profile.release]
 lto = "thin"

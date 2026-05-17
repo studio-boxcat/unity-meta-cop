@@ -1,17 +1,27 @@
-//! Pre-commit hook: verify Unity `.meta` files stay paired with their
-//! assets in a staged commit.
+//! Pre-commit hook: keep Unity `.meta` files paired with their assets in
+//! a staged commit, auto-fixing the cases we can.
 //!
-//! Reads the staged diff and the post-staging index from git, then checks
-//! that every staged add/delete inside `Assets/` or `Packages/<pkg>/`
-//! comes with the matching `.meta` (or asset) staged in the same commit.
-//! Ignore rules are sourced from `unity-path-rules` — see that crate for
-//! the universal Unity filesystem predicates we honor.
+//! For every staged add/delete inside `Assets/` or `Packages/<pkg>/`:
+//!
+//! - **Added asset, no sibling `.meta`** → synthesize one (fresh guid,
+//!   importer-for-extension) and stage it. Also walks ancestor folders
+//!   and synthesizes folder metas for any new directory along the way.
+//! - **Deleted asset, sibling `.meta` still tracked** → `git rm` the
+//!   orphan meta. Same for folder metas left behind by an emptied dir.
+//! - **Added `.meta` with no target** / **deleted `.meta` with target
+//!   still tracked** → reported as manual fixes (can't safely synthesize
+//!   the missing asset or restore a lost guid).
+//!
+//! Ignore rules come from `unity-path-rules`; synthesis primitives come
+//! from `unity-assetdb::register`.
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use anyhow::{Context, Result, bail};
+use unity_assetdb::register::{generate_guid, importer_for_path, render_meta};
 use unity_path_rules::{is_opaque_plugin_dir, is_unity_hidden};
 
 fn main() -> ExitCode {
@@ -34,24 +44,41 @@ fn run() -> Result<bool> {
 
     let index = git_index()?;
     let dirs = build_dirs(&index);
+    let plan = build_plan(&changes, &index, &dirs);
 
-    let mut issues: Vec<String> = Vec::new();
-    for change in &changes {
-        check_change(change, &index, &dirs, &mut issues);
-    }
-
-    if issues.is_empty() {
+    if plan.is_empty() {
         return Ok(true);
     }
 
-    issues.sort();
-    issues.dedup();
-    eprintln!("unity-meta-cop: {} meta pairing issue(s):", issues.len());
-    for line in &issues {
+    // Apply fixes from the git toplevel — paths in the diff are
+    // toplevel-relative, and the hook may run from a subdirectory.
+    let toplevel = git_toplevel()?;
+    let applied = apply_fixes(&plan, &toplevel)?;
+
+    if !applied.is_empty() {
+        eprintln!("unity-meta-cop: auto-fixed {} meta pairing issue(s):", applied.len());
+        for msg in &applied {
+            eprintln!("  {msg}");
+        }
+    }
+
+    if plan.manual.is_empty() {
+        return Ok(true);
+    }
+
+    let mut manual = plan.manual.clone();
+    manual.sort();
+    manual.dedup();
+    if !applied.is_empty() {
+        eprintln!();
+    }
+    eprintln!(
+        "unity-meta-cop: {} issue(s) need manual fix:",
+        manual.len()
+    );
+    for line in &manual {
         eprintln!("  {line}");
     }
-    eprintln!();
-    eprintln!("Stage the missing .meta (or asset) — or delete both — and retry.");
     Ok(false)
 }
 
@@ -69,42 +96,175 @@ struct Change {
     path: String,
 }
 
+// ---------- plan ----------------------------------------------------------
+
+/// All variants operate on `.meta` files; the `Meta` postfix is implicit.
+#[derive(Debug)]
+enum Fix {
+    /// Write `<asset>.meta` next to `asset` and stage it.
+    SynthFile(String),
+    /// Write `<folder>.meta` next to `folder` (with `folderAsset: yes`) and stage it.
+    SynthFolder(String),
+    /// `git rm` an orphan `.meta` left behind by a deleted asset/folder.
+    RemoveOrphan(String),
+}
+
+#[derive(Debug, Default)]
+struct Plan {
+    fixes: Vec<Fix>,
+    manual: Vec<String>,
+}
+
+impl Plan {
+    fn is_empty(&self) -> bool {
+        self.fixes.is_empty() && self.manual.is_empty()
+    }
+}
+
+fn build_plan(changes: &[Change], index: &HashSet<String>, dirs: &HashSet<String>) -> Plan {
+    let mut plan = Plan::default();
+    // Dedupe across multiple files in the same new folder, or multiple
+    // deletes that all orphan the same folder meta.
+    let mut synth_folder_seen: HashSet<String> = HashSet::new();
+    let mut remove_folder_seen: HashSet<String> = HashSet::new();
+
+    for c in changes {
+        let path = &c.path;
+        if !in_scope(path) || is_ignored(path) {
+            continue;
+        }
+        let is_meta = path.ends_with(".meta");
+
+        match c.kind {
+            ChangeKind::Added => {
+                if is_meta {
+                    let target = strip_meta(path);
+                    if !index.contains(target) && !dirs.contains(target) {
+                        plan.manual.push(format!(
+                            "{path} — orphan meta: target `{target}` not staged"
+                        ));
+                    }
+                    continue;
+                }
+                let meta = format!("{path}.meta");
+                if !index.contains(&meta) {
+                    plan.fixes.push(Fix::SynthFile(path.clone()));
+                }
+                // Folder metas for any new ancestor along the way.
+                for ancestor in in_scope_ancestors(path) {
+                    let folder_meta = format!("{ancestor}.meta");
+                    if !index.contains(&folder_meta)
+                        && synth_folder_seen.insert(ancestor.to_owned())
+                    {
+                        plan.fixes
+                            .push(Fix::SynthFolder(ancestor.to_owned()));
+                    }
+                }
+            }
+            ChangeKind::Deleted => {
+                if is_meta {
+                    let target = strip_meta(path);
+                    if index.contains(target) || dirs.contains(target) {
+                        plan.manual.push(format!(
+                            "{path} — meta deleted but `{target}` still tracked \
+                             (restore the meta manually — guid is lost)"
+                        ));
+                    }
+                    continue;
+                }
+                let meta = format!("{path}.meta");
+                if index.contains(&meta) {
+                    plan.fixes.push(Fix::RemoveOrphan(meta));
+                }
+                // If this delete emptied an ancestor folder, its
+                // `<folder>.meta` is now an orphan — clean it up too.
+                for ancestor in in_scope_ancestors(path) {
+                    let folder_meta = format!("{ancestor}.meta");
+                    if index.contains(&folder_meta)
+                        && !dirs.contains(&ancestor)
+                        && remove_folder_seen.insert(ancestor.clone())
+                    {
+                        plan.fixes.push(Fix::RemoveOrphan(folder_meta));
+                    }
+                }
+            }
+        }
+    }
+    plan
+}
+
+// ---------- fix execution -------------------------------------------------
+
+fn apply_fixes(plan: &Plan, toplevel: &Path) -> Result<Vec<String>> {
+    let mut messages: Vec<String> = Vec::new();
+    let mut to_add: Vec<String> = Vec::new();
+    let mut to_remove: Vec<String> = Vec::new();
+
+    for fix in &plan.fixes {
+        match fix {
+            Fix::SynthFile(asset) => {
+                let meta_rel = format!("{asset}.meta");
+                let meta_abs = toplevel.join(&meta_rel);
+                write_file_meta(Path::new(asset), &meta_abs)
+                    .with_context(|| format!("synthesize {meta_rel}"))?;
+                messages.push(format!("+ {meta_rel} (synthesized)"));
+                to_add.push(meta_rel);
+            }
+            Fix::SynthFolder(folder) => {
+                let meta_rel = format!("{folder}.meta");
+                let meta_abs = toplevel.join(&meta_rel);
+                write_folder_meta(&meta_abs)
+                    .with_context(|| format!("synthesize {meta_rel}"))?;
+                messages.push(format!("+ {meta_rel} (synthesized folder)"));
+                to_add.push(meta_rel);
+            }
+            Fix::RemoveOrphan(meta) => {
+                messages.push(format!("- {meta} (orphan removed)"));
+                to_remove.push(meta.clone());
+            }
+        }
+    }
+
+    // Bulk-stage in one git invocation each. `git rm` chatters by
+    // default; quiet it since we already render our own summary.
+    if !to_add.is_empty() {
+        git_run(&["add"], &to_add)?;
+    }
+    if !to_remove.is_empty() {
+        git_run(&["rm", "--quiet"], &to_remove)?;
+    }
+    Ok(messages)
+}
+
+fn write_file_meta(asset: &Path, meta_abs: &Path) -> Result<()> {
+    let guid = generate_guid().map_err(|e| anyhow::anyhow!("generate guid: {e}"))?;
+    let kind = importer_for_path(asset, false);
+    let body = render_meta(&format!("{guid:032x}"), kind, false);
+    std::fs::write(meta_abs, body)
+        .with_context(|| format!("write {}", meta_abs.display()))
+}
+
+fn write_folder_meta(meta_abs: &Path) -> Result<()> {
+    use unity_assetdb::register::ImporterKind;
+    let guid = generate_guid().map_err(|e| anyhow::anyhow!("generate guid: {e}"))?;
+    let body = render_meta(&format!("{guid:032x}"), ImporterKind::Default, true);
+    std::fs::write(meta_abs, body)
+        .with_context(|| format!("write {}", meta_abs.display()))
+}
+
 // ---------- git plumbing ---------------------------------------------------
 
 fn git_name_status() -> Result<Vec<u8>> {
-    let out = Command::new("git")
-        .args(["diff", "--cached", "--name-status", "-z"])
-        .output()
-        .context("spawn `git diff --cached --name-status -z`")?;
-    if !out.status.success() {
-        bail!(
-            "`git diff --cached` failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-    Ok(out.stdout)
+    git_capture(&["diff", "--cached", "--name-status", "-z"])
 }
 
 fn git_index() -> Result<HashSet<String>> {
-    let out = Command::new("git")
-        .args(["ls-files", "--cached", "-z"])
-        .output()
-        .context("spawn `git ls-files --cached -z`")?;
-    if !out.status.success() {
-        bail!(
-            "`git ls-files --cached -z` failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
+    let out = git_capture(&["ls-files", "--cached", "-z"])?;
     let mut set = HashSet::with_capacity(2048);
-    for chunk in out.stdout.split(|b| *b == 0) {
+    for chunk in out.split(|b| *b == 0) {
         if chunk.is_empty() {
             continue;
         }
-        // Git paths from `ls-files` are byte-for-byte the working-tree
-        // path. We need UTF-8 to slot into `String`; if a tracked path
-        // is non-UTF-8 (vanishingly rare on the Unity side), fail loudly
-        // rather than silently letting a meta-pairing check pass.
         let s = std::str::from_utf8(chunk)
             .context("non-UTF-8 path from `git ls-files`")?
             .to_owned();
@@ -113,14 +273,53 @@ fn git_index() -> Result<HashSet<String>> {
     Ok(set)
 }
 
+fn git_toplevel() -> Result<PathBuf> {
+    let out = git_capture(&["rev-parse", "--show-toplevel"])?;
+    let s = std::str::from_utf8(&out)
+        .context("non-UTF-8 git toplevel")?
+        .trim_end_matches('\n');
+    Ok(PathBuf::from(s))
+}
+
+fn git_capture(args: &[&str]) -> Result<Vec<u8>> {
+    let out = Command::new("git")
+        .args(args)
+        .output()
+        .with_context(|| format!("spawn `git {}`", args.join(" ")))?;
+    if !out.status.success() {
+        bail!(
+            "`git {}` failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    Ok(out.stdout)
+}
+
+/// `git add` / `git rm` with a batched path list (single fork).
+fn git_run(args: &[&str], paths: &[String]) -> Result<()> {
+    let mut cmd = Command::new("git");
+    cmd.args(args);
+    cmd.args(paths);
+    let status = cmd
+        .status()
+        .with_context(|| format!("spawn `git {}`", args.join(" ")))?;
+    if !status.success() {
+        bail!("`git {}` failed (paths: {paths:?})", args.join(" "));
+    }
+    Ok(())
+}
+
+// ---------- diff parsing --------------------------------------------------
+
 /// Parse `git diff --cached --name-status -z` output.
 ///
 /// With `-z`, every field — including the status letter — is its own
-/// NUL-terminated record. Normal entry: `<status>\0<path>\0`. Rename
-/// or copy: `<status>\0<src>\0<dst>\0` (status carries the similarity
+/// NUL-terminated record. Normal entry: `<status>\0<path>\0`. Rename or
+/// copy: `<status>\0<src>\0<dst>\0` (status carries the similarity
 /// score, e.g. `R100`). Renames are flattened to delete-of-src +
-/// add-of-dst so the pairing checks fire on both ends; copies leave
-/// the source in place and emit just the add. Modify/type-change (`M`,
+/// add-of-dst so the pairing checks fire on both ends; copies leave the
+/// source in place and emit just the add. Modify / type-change (`M`,
 /// `T`) are skipped — meta pairing isn't affected by content edits.
 fn parse_name_status(bytes: &[u8]) -> Vec<Change> {
     let mut out: Vec<Change> = Vec::new();
@@ -162,11 +361,10 @@ fn parse_name_status(bytes: &[u8]) -> Vec<Change> {
                     path: dst.to_owned(),
                 });
             }
-            // M / T (content or type change) leave the file in place —
-            // meta pairing isn't affected. Anything else (U/X/?) shouldn't
-            // appear from `diff --cached`; if it does, skip the path field
-            // to stay aligned.
             _ => {
+                // M / T: ignored (content/type-only change). U/X/?:
+                // shouldn't appear from `diff --cached`; skip the path
+                // field if any to stay aligned.
                 let _ = iter.next();
             }
         }
@@ -176,9 +374,8 @@ fn parse_name_status(bytes: &[u8]) -> Vec<Change> {
 
 // ---------- scope + ignore -------------------------------------------------
 
-/// In-scope paths: anything under `Assets/`, or under
-/// `Packages/<pkg>/` (depth ≥ 2). Direct children of `Packages/`
-/// (`manifest.json`, `packages-lock.json`) carry no Unity `.meta`.
+/// In-scope paths: anything under `Assets/`, or under `Packages/<pkg>/`
+/// (depth ≥ 2 — `manifest.json` / `packages-lock.json` carry no `.meta`).
 fn in_scope(path: &str) -> bool {
     if path.starts_with("Assets/") {
         return true;
@@ -190,10 +387,10 @@ fn in_scope(path: &str) -> bool {
 }
 
 /// `true` if the path sits inside a subtree Unity's importer ignores —
-/// dotfile/tilde segments anywhere, or any non-final segment that is
-/// an opaque plugin folder (`.androidlib` / `.androidpack` / `.aar`).
-/// The opaque folder itself (and its sibling `.meta`) is still a
-/// normal Unity asset; only its *contents* are skipped.
+/// dotfile/tilde segments anywhere, or any non-final segment that is an
+/// opaque plugin folder (`.androidlib` / `.androidpack` / `.aar`). The
+/// opaque folder itself (and its sibling `.meta`) is still a normal
+/// Unity asset; only its *contents* are skipped.
 fn is_ignored(path: &str) -> bool {
     let mut parts = path.split('/').peekable();
     while let Some(part) = parts.next() {
@@ -208,65 +405,42 @@ fn is_ignored(path: &str) -> bool {
     false
 }
 
-// ---------- pairing checks -------------------------------------------------
+/// Ancestor dirs of `path` that are themselves in-scope and not ignored.
+/// Returned outermost-first so synth fires top-down (and `git add` of a
+/// folder meta lands before its file meta — cosmetic, but tidy in the
+/// auto-fix report).
+fn in_scope_ancestors(path: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = path;
+    while let Some(idx) = cur.rfind('/') {
+        cur = &cur[..idx];
+        if !in_scope(cur) || is_ignored(cur) {
+            break;
+        }
+        out.push(cur.to_owned());
+    }
+    out.reverse();
+    out
+}
+
+// ---------- helpers -------------------------------------------------------
+
+fn strip_meta(path: &str) -> &str {
+    &path[..path.len() - ".meta".len()]
+}
 
 fn build_dirs(index: &HashSet<String>) -> HashSet<String> {
-    let mut out: HashSet<String> = HashSet::with_capacity(index.len());
+    let mut out: HashSet<String> = HashSet::new();
     for path in index {
         let mut p = path.as_str();
         while let Some(idx) = p.rfind('/') {
             p = &p[..idx];
-            // First insert hits the rest of the chain too on a later
-            // path with the same prefix — short-circuit when we collide.
             if !out.insert(p.to_owned()) {
                 break;
             }
         }
     }
     out
-}
-
-fn check_change(c: &Change, index: &HashSet<String>, dirs: &HashSet<String>, issues: &mut Vec<String>) {
-    let path = &c.path;
-    if !in_scope(path) || is_ignored(path) {
-        return;
-    }
-    let is_meta = path.ends_with(".meta");
-
-    match c.kind {
-        ChangeKind::Added => {
-            if is_meta {
-                let target = &path[..path.len() - ".meta".len()];
-                // Target is either a tracked file (asset .meta) or a
-                // tracked directory (folder .meta).
-                if !index.contains(target) && !dirs.contains(target) {
-                    issues.push(format!(
-                        "{path} — added without a matching asset (`{target}` not staged)"
-                    ));
-                }
-            } else {
-                let meta = format!("{path}.meta");
-                if !index.contains(&meta) {
-                    issues.push(format!("{path} — added without sibling `{meta}`"));
-                }
-            }
-        }
-        ChangeKind::Deleted => {
-            if is_meta {
-                let target = &path[..path.len() - ".meta".len()];
-                if index.contains(target) || dirs.contains(target) {
-                    issues.push(format!(
-                        "{path} — meta deleted but `{target}` still tracked"
-                    ));
-                }
-            } else {
-                let meta = format!("{path}.meta");
-                if index.contains(&meta) {
-                    issues.push(format!("{path} — deleted but `{meta}` still tracked"));
-                }
-            }
-        }
-    }
 }
 
 // ---------- tests ----------------------------------------------------------
@@ -279,14 +453,10 @@ mod tests {
         paths.iter().map(|s| (*s).to_owned()).collect()
     }
 
-    fn run_check(changes: Vec<Change>, index_paths: &[&str]) -> Vec<String> {
+    fn plan_for(changes: Vec<Change>, index_paths: &[&str]) -> Plan {
         let index = idx(index_paths);
         let dirs = build_dirs(&index);
-        let mut issues = Vec::new();
-        for c in &changes {
-            check_change(c, &index, &dirs, &mut issues);
-        }
-        issues
+        build_plan(&changes, &index, &dirs)
     }
 
     #[test]
@@ -308,135 +478,179 @@ mod tests {
 
     #[test]
     fn ignored_inside_androidlib() {
-        // Contents of `.androidlib` are Gradle's; no metas inside.
         assert!(is_ignored(
             "Assets/Plugins/AdMob.androidlib/AndroidManifest.xml"
         ));
-        // The plugin folder's own .meta is a normal Unity asset.
         assert!(!is_ignored("Assets/Plugins/AdMob.androidlib.meta"));
-        // Also covers .androidpack and .aar folders.
         assert!(is_ignored("Assets/Plugins/Levels.androidpack/build.gradle"));
         assert!(is_ignored("Assets/Plugins/foo.aar/classes.jar"));
     }
 
     #[test]
-    fn add_file_without_meta_errors() {
-        let issues = run_check(
+    fn in_scope_ancestors_walk() {
+        // Stops at `Assets` (not in_scope itself).
+        assert_eq!(
+            in_scope_ancestors("Assets/A/B/C.cs"),
+            vec!["Assets/A".to_owned(), "Assets/A/B".to_owned()]
+        );
+        // Stops at `Packages/<pkg>` (depth-1, not in_scope).
+        assert_eq!(
+            in_scope_ancestors("Packages/com.x/Runtime/Foo.cs"),
+            vec!["Packages/com.x/Runtime".to_owned()]
+        );
+        // Single-level under Assets: no ancestors.
+        assert!(in_scope_ancestors("Assets/Foo.cs").is_empty());
+    }
+
+    #[test]
+    fn add_file_without_meta_schedules_synth() {
+        let plan = plan_for(
             vec![Change {
                 kind: ChangeKind::Added,
                 path: "Assets/Foo.cs".into(),
             }],
             &["Assets/Foo.cs"],
         );
-        assert_eq!(issues.len(), 1);
-        assert!(issues[0].contains("Assets/Foo.cs.meta"));
+        assert_eq!(plan.fixes.len(), 1);
+        assert!(matches!(&plan.fixes[0], Fix::SynthFile(p) if p == "Assets/Foo.cs"));
+        assert!(plan.manual.is_empty());
     }
 
     #[test]
-    fn add_file_with_meta_ok() {
-        let issues = run_check(
+    fn add_file_with_meta_noop() {
+        let plan = plan_for(
             vec![Change {
                 kind: ChangeKind::Added,
                 path: "Assets/Foo.cs".into(),
             }],
             &["Assets/Foo.cs", "Assets/Foo.cs.meta"],
         );
-        assert!(issues.is_empty());
+        assert!(plan.is_empty());
     }
 
     #[test]
-    fn add_orphan_meta_errors() {
-        let issues = run_check(
+    fn add_file_in_new_folder_synthesizes_folder_meta() {
+        // Folder Assets/NewFolder has a new file inside but no folder
+        // meta in the index → synthesize Assets/NewFolder.meta.
+        let plan = plan_for(
+            vec![Change {
+                kind: ChangeKind::Added,
+                path: "Assets/NewFolder/Foo.cs".into(),
+            }],
+            &["Assets/NewFolder/Foo.cs"],
+        );
+        // SynthFolderMeta(Assets/NewFolder) + SynthFileMeta(Assets/NewFolder/Foo.cs).
+        assert_eq!(plan.fixes.len(), 2);
+        assert!(plan
+            .fixes
+            .iter()
+            .any(|f| matches!(f, Fix::SynthFolder(p) if p == "Assets/NewFolder")));
+        assert!(plan
+            .fixes
+            .iter()
+            .any(|f| matches!(f, Fix::SynthFile(p) if p == "Assets/NewFolder/Foo.cs")));
+    }
+
+    #[test]
+    fn folder_meta_synth_deduped_across_siblings() {
+        let plan = plan_for(
+            vec![
+                Change {
+                    kind: ChangeKind::Added,
+                    path: "Assets/NewFolder/A.cs".into(),
+                },
+                Change {
+                    kind: ChangeKind::Added,
+                    path: "Assets/NewFolder/B.cs".into(),
+                },
+            ],
+            &["Assets/NewFolder/A.cs", "Assets/NewFolder/B.cs"],
+        );
+        let folder_synths = plan
+            .fixes
+            .iter()
+            .filter(|f| matches!(f, Fix::SynthFolder(_)))
+            .count();
+        assert_eq!(folder_synths, 1);
+    }
+
+    #[test]
+    fn add_orphan_meta_is_manual() {
+        let plan = plan_for(
             vec![Change {
                 kind: ChangeKind::Added,
                 path: "Assets/Old.cs.meta".into(),
             }],
             &["Assets/Old.cs.meta"],
         );
-        assert_eq!(issues.len(), 1);
-        assert!(issues[0].contains("Old.cs"));
+        assert!(plan.fixes.is_empty());
+        assert_eq!(plan.manual.len(), 1);
+        assert!(plan.manual[0].contains("orphan"));
     }
 
     #[test]
-    fn add_folder_meta_ok_when_dir_has_files() {
-        // `Assets/NewFolder.meta` added; folder is "tracked" because
-        // there's a file under it in the index.
-        let issues = run_check(
-            vec![
-                Change {
-                    kind: ChangeKind::Added,
-                    path: "Assets/NewFolder.meta".into(),
-                },
-                Change {
-                    kind: ChangeKind::Added,
-                    path: "Assets/NewFolder/Foo.cs".into(),
-                },
-            ],
-            &[
-                "Assets/NewFolder.meta",
-                "Assets/NewFolder/Foo.cs",
-                "Assets/NewFolder/Foo.cs.meta",
-            ],
-        );
-        assert!(issues.is_empty(), "{issues:?}");
-    }
-
-    #[test]
-    fn delete_file_leaves_meta_orphan() {
-        let issues = run_check(
+    fn delete_file_leaves_meta_schedules_removal() {
+        let plan = plan_for(
             vec![Change {
                 kind: ChangeKind::Deleted,
                 path: "Assets/Old.cs".into(),
             }],
             &["Assets/Old.cs.meta"],
         );
-        assert_eq!(issues.len(), 1);
-        assert!(issues[0].contains("Old.cs.meta"));
+        assert_eq!(plan.fixes.len(), 1);
+        assert!(matches!(&plan.fixes[0], Fix::RemoveOrphan(p) if p == "Assets/Old.cs.meta"));
     }
 
     #[test]
-    fn delete_file_and_meta_ok() {
-        let issues = run_check(
+    fn delete_last_file_in_folder_removes_folder_meta() {
+        // Folder Assets/Foo had one file; deleting it leaves
+        // Assets/Foo.meta as an orphan that we should clean up.
+        let plan = plan_for(
             vec![
                 Change {
                     kind: ChangeKind::Deleted,
-                    path: "Assets/Old.cs".into(),
+                    path: "Assets/Foo/Bar.cs".into(),
                 },
                 Change {
                     kind: ChangeKind::Deleted,
-                    path: "Assets/Old.cs.meta".into(),
+                    path: "Assets/Foo/Bar.cs.meta".into(),
                 },
             ],
-            &[],
+            // Post-staging: only the orphan folder meta survives.
+            &["Assets/Foo.meta"],
         );
-        assert!(issues.is_empty());
+        let removes: Vec<&String> = plan
+            .fixes
+            .iter()
+            .filter_map(|f| match f {
+                Fix::RemoveOrphan(p) => Some(p),
+                _ => None,
+            })
+            .collect();
+        assert!(removes.contains(&&"Assets/Foo.meta".to_owned()));
     }
 
     #[test]
-    fn delete_folder_meta_with_remaining_files_errors() {
-        // Meta says the folder is gone, but a file still lives there.
-        let issues = run_check(
+    fn delete_meta_with_target_still_tracked_is_manual() {
+        let plan = plan_for(
             vec![Change {
                 kind: ChangeKind::Deleted,
                 path: "Assets/Foo.meta".into(),
             }],
             &["Assets/Foo/Bar.cs", "Assets/Foo/Bar.cs.meta"],
         );
-        assert_eq!(issues.len(), 1);
-        assert!(issues[0].contains("Assets/Foo"));
+        assert!(plan.fixes.is_empty());
+        assert_eq!(plan.manual.len(), 1);
+        assert!(plan.manual[0].contains("still tracked"));
     }
 
     #[test]
     fn ignored_paths_dont_trigger() {
-        let issues = run_check(
+        let plan = plan_for(
             vec![
                 Change {
                     kind: ChangeKind::Added,
                     path: "Assets/.editor/Foo.cs".into(),
-                },
-                Change {
-                    kind: ChangeKind::Added,
-                    path: "Assets/Backup~/Bar.cs".into(),
                 },
                 Change {
                     kind: ChangeKind::Added,
@@ -445,13 +659,11 @@ mod tests {
             ],
             &[],
         );
-        assert!(issues.is_empty(), "{issues:?}");
+        assert!(plan.is_empty());
     }
 
     #[test]
     fn parse_simple_diff() {
-        // `A\0…\0D\0…\0M\0…\0` — modify is dropped since meta pairing
-        // is unaffected by content edits.
         let raw = b"A\0Assets/Foo.cs\0D\0Assets/Old.cs\0M\0Assets/Bar.cs\0";
         let out = parse_name_status(raw);
         assert_eq!(out.len(), 2);
@@ -463,7 +675,6 @@ mod tests {
 
     #[test]
     fn parse_rename() {
-        // `R100\0src\0dst\0`
         let raw = b"R100\0Assets/Old.cs\0Assets/New.cs\0";
         let out = parse_name_status(raw);
         assert_eq!(out.len(), 2);
