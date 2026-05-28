@@ -58,9 +58,14 @@ the rules match what Unity's importer itself skips:
   `*.aar`. The folder itself (and its `.meta`) are still tracked; only its
   contents are skipped (Unity hands them to Gradle untouched).
 
-Tool-specific exclusions stay out of scope — e.g. unity-assetdb drops
-`.asmdef` / `.md` from its name pool, but those *do* carry Unity `.meta`
-files, so the pairing check (and the synth) honors them.
+Tool-specific exclusions stay out of `unity-path-rules` scope — e.g.
+unity-assetdb drops `.asmdef` / `.md` from its name pool, but those *do*
+carry Unity `.meta` files as far as the importer is concerned.
+
+`META_EXEMPT_EXTS` (`main.rs`): extensions whose metas the project git-ignores
+(`.md` / `.tps`). meta-cop neither requires, synthesizes, nor flags their
+pairing. `.tpsheet` is intentionally excluded — its TPSheetImporter `_prefix`
+is live config, so its meta stays paired.
 
 ## Exit codes
 

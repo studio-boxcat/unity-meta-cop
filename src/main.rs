@@ -130,7 +130,7 @@ fn build_plan(changes: &[Change], index: &HashSet<String>, dirs: &HashSet<String
 
     for c in changes {
         let path = &c.path;
-        if !in_scope(path) || is_ignored(path) {
+        if !in_scope(path) || is_ignored(path) || is_meta_exempt(path) {
             continue;
         }
         let is_meta = path.ends_with(".meta");
@@ -405,6 +405,24 @@ fn is_ignored(path: &str) -> bool {
     false
 }
 
+/// Asset extensions whose `.meta` the consuming project git-ignores
+/// (`meow-tower/.gitignore`) — regenerable, non-guid-referenced aux files
+/// (`.tps`'s ScriptedImporter `_prefix` is legacy). meta-cop neither requires,
+/// synthesizes, nor flags-as-orphan their pairing. `.tpsheet` is deliberately
+/// absent — its TPSheetImporter `_prefix` is live config, so it stays paired.
+/// Project policy, hence local here rather than in `unity-path-rules`.
+const META_EXEMPT_EXTS: [&str; 2] = ["md", "tps"];
+
+/// `true` if `path` is an asset (or its `.meta`) whose extension is in
+/// [`META_EXEMPT_EXTS`].
+fn is_meta_exempt(path: &str) -> bool {
+    let asset = path.strip_suffix(".meta").unwrap_or(path);
+    Path::new(asset)
+        .extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|ext| META_EXEMPT_EXTS.contains(&ext))
+}
+
 /// Ancestor dirs of `path` that are themselves in-scope and not ignored.
 /// Returned outermost-first so synth fires top-down (and `git add` of a
 /// folder meta lands before its file meta — cosmetic, but tidy in the
@@ -660,6 +678,56 @@ mod tests {
             &[],
         );
         assert!(plan.is_empty());
+    }
+
+    #[test]
+    fn is_meta_exempt_matches_asset_and_meta() {
+        for p in [
+            "Assets/Doc.md",
+            "Assets/Doc.md.meta",
+            "Assets/Foo.prefab.md", // asset-note .md
+            "Assets/UI/Atlas.tps",
+            "Assets/UI/Atlas.tps.meta",
+        ] {
+            assert!(is_meta_exempt(p), "{p} should be exempt");
+        }
+        for p in [
+            // .tpsheet stays paired — its TPSheetImporter _prefix is live config.
+            "Assets/UI/Atlas.tpsheet",
+            "Assets/UI/Atlas.tpsheet.meta",
+            "Assets/Foo.prefab",
+            "Assets/Foo.png.meta",
+            "Assets/Foo.cs",
+        ] {
+            assert!(!is_meta_exempt(p), "{p} should NOT be exempt");
+        }
+    }
+
+    #[test]
+    fn meta_exempt_delete_meta_with_tracked_target_is_noop() {
+        let plan = plan_for(
+            vec![Change {
+                kind: ChangeKind::Deleted,
+                path: "Assets/UI/Atlas.tps.meta".into(),
+            }],
+            &["Assets/UI/Atlas.tps"],
+        );
+        assert!(plan.is_empty());
+    }
+
+    #[test]
+    fn tpsheet_meta_still_enforced() {
+        // Deleting a .tpsheet.meta while the .tpsheet stays tracked must remain
+        // a manual-fix error (tpsheet is NOT exempt — _prefix is live config).
+        let plan = plan_for(
+            vec![Change {
+                kind: ChangeKind::Deleted,
+                path: "Assets/UI/Atlas.tpsheet.meta".into(),
+            }],
+            &["Assets/UI/Atlas.tpsheet"],
+        );
+        assert_eq!(plan.manual.len(), 1);
+        assert!(plan.manual[0].contains("still tracked"));
     }
 
     #[test]
