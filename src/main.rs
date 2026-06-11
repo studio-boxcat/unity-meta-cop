@@ -239,7 +239,7 @@ fn apply_fixes(plan: &Plan, toplevel: &Path) -> Result<Vec<String>> {
 fn write_file_meta(asset: &Path, meta_abs: &Path) -> Result<()> {
     let guid = generate_guid().map_err(|e| anyhow::anyhow!("generate guid: {e}"))?;
     let kind = importer_for_path(asset, false);
-    let body = render_meta(&format!("{guid:032x}"), kind, false);
+    let body = render_meta(&guid.to_string(), kind, false);
     std::fs::write(meta_abs, body)
         .with_context(|| format!("write {}", meta_abs.display()))
 }
@@ -247,7 +247,7 @@ fn write_file_meta(asset: &Path, meta_abs: &Path) -> Result<()> {
 fn write_folder_meta(meta_abs: &Path) -> Result<()> {
     use unity_assetdb::register::ImporterKind;
     let guid = generate_guid().map_err(|e| anyhow::anyhow!("generate guid: {e}"))?;
-    let body = render_meta(&format!("{guid:032x}"), ImporterKind::Default, true);
+    let body = render_meta(&guid.to_string(), ImporterKind::Default, true);
     std::fs::write(meta_abs, body)
         .with_context(|| format!("write {}", meta_abs.display()))
 }

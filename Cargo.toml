@@ -12,11 +12,11 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
-unity-path-rules = { path = "../unity-assetdb/crates/unity-path-rules" }
+unity-path-rules = { path = "../boxcat-rust-tools/crates/unity-path-rules" }
 # `unity-assetdb` provides the `.meta` synthesis primitives (`generate_guid`,
 # `importer_for_path`, `render_meta`) via its `register` module. Default
 # features drop the `cli` feature (we don't need clap).
-unity-assetdb = { path = "../unity-assetdb", default-features = false }
+unity-assetdb = { path = "../boxcat-rust-tools/crates/unity-assetdb", default-features = false }
 
 [profile.release]
 lto = "thin"
